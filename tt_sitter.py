@@ -17,6 +17,7 @@ import datetime as dt
 import json
 import os
 import random
+import re
 import sys
 import time
 import traceback
@@ -101,6 +102,20 @@ def write_state(data):
 
 
 # ---------------------------------------------------------------- browser ---
+def real_user_agent(pw):
+    """UA с настоящей версией браузера и платформой Linux: несоответствие версии/ОС
+    (UA говорит одно, браузер — другое) TikTok может счесть подозрительным."""
+    import subprocess
+    try:
+        out = subprocess.run([pw.chromium.executable_path, "--version"], capture_output=True,
+                             text=True, timeout=20).stdout
+        ver = re.search(r"(\d+)\.\d+\.\d+\.\d+", out).group(1)
+        return (f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                f"Chrome/{ver}.0.0.0 Safari/537.36")
+    except Exception:
+        return USER_AGENT
+
+
 def open_browser(pw, cfg):
     PROFILE_DIR.mkdir(parents=True, exist_ok=True)
     kwargs = dict(
@@ -109,7 +124,7 @@ def open_browser(pw, cfg):
         # channel="chromium" = полноценный Chromium в новом headless-режиме,
         # его сложнее отличить от обычного браузера, чем headless-shell.
         channel="chromium",
-        user_agent=USER_AGENT,
+        user_agent=real_user_agent(pw),
         locale="en-US",
         viewport={"width": 1366, "height": 860},
         args=[
@@ -248,6 +263,31 @@ JS_CLICK_CLOSE = """(words) => {
 }"""
 
 
+def handle_screen_time(page, text):
+    """«Ready to close TikTok? … enter the passcode 1234 to return to TikTok» — это ваш
+    собственный дневной лимит экранного времени. Вводим показанный код и возвращаемся."""
+    m = re.search(r"passcode\s*(\d{4,6})", text, re.I) or re.search(r"код\D{0,20}(\d{4,6})", text, re.I)
+    if not m:
+        return False
+    code = m.group(1)
+    scope = page.locator("#tux-portal-container, [role='dialog']")
+    try:
+        field = scope.locator("input").first
+        field.click(timeout=5000)
+        field.fill("")
+        page.keyboard.type(code, delay=120)
+        page.wait_for_timeout(600)
+        for nm in ["Return to TikTok", "Вернуться в TikTok", "Return", "Continue"]:
+            if click_visible(scope.get_by_role("button", name=nm, exact=False)):
+                break
+        page.wait_for_timeout(2000)
+        log("Окно лимита экранного времени: ввёл показанный код")
+        return True
+    except Exception as e:
+        log(f"Не удалось пройти окно лимита экранного времени: {e}")
+        return False
+
+
 def close_modals(page):
     """Закрывает всплывающие окна TikTok (например «Level up your account»),
     которые перекрывают чат и перехватывают фокус. Возвращает True, если окон не осталось."""
@@ -264,6 +304,8 @@ def close_modals(page):
             if m not in logged:
                 log(f"Всплывающее окно: {m!r}")
                 logged.add(m)
+        if any(handle_screen_time(page, m) for m in modals):
+            continue
         page.keyboard.press("Escape")
         page.wait_for_timeout(700)
         try:
@@ -448,31 +490,31 @@ def send_once(cfg, force=False):
                 screenshot(page, "not-typed")
                 raise RuntimeError(f"Текст не попал в поле ввода (в поле: {typed!r}).")
 
-            # 2) отправляем и ждём, что поле очистится
+            # 2) отправляем; успех = в переписке появилось новое сообщение
+            #    или поле ввода очистилось (поле ищем заново — старая ссылка могла устареть)
+            def delivered():
+                after = count_bubbles(page, msg)
+                if before >= 0 and after > before:
+                    return True
+                fresh = find_input(page, 1500)
+                return fresh is not None and input_text(fresh) == ""
+
             page.keyboard.press("Enter")
-            cleared = False
-            for _ in range(10):
-                page.wait_for_timeout(700)
-                if input_text(inp) == "":
-                    cleared = True
+            ok = False
+            for _ in range(15):
+                page.wait_for_timeout(800)
+                if delivered():
+                    ok = True
                     break
-            if not cleared:
+            if not ok:
                 btn = page.locator('[data-e2e="message-send"], [data-e2e="send-button"], [aria-label="Send"]')
                 if click_visible(btn):
                     page.wait_for_timeout(3000)
-                    cleared = input_text(inp) == ""
-            if not cleared:
+                    ok = delivered()
+            if not ok:
                 screenshot(page, "not-sent")
-                raise RuntimeError("Сообщение набрано, но не отправилось (поле не очистилось).")
-
-            # 3) сообщение появилось в переписке
-            after = before
-            for _ in range(10):
-                after = count_bubbles(page, msg)
-                if before >= 0 and after > before:
-                    break
-                page.wait_for_timeout(700)
-            if before >= 0 and after <= before:
+                raise RuntimeError("Сообщение набрано, но не отправилось.")
+            if before >= 0 and count_bubbles(page, msg) <= before:
                 log("ВНИМАНИЕ: поле очистилось, но новое сообщение в чате не видно — проверьте скриншот.")
             screenshot(page, "sent")
             log(f"Отправлено @{cfg['target']}: {message!r}")
