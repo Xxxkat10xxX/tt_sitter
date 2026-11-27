@@ -65,6 +65,11 @@ systemctl list-timers tt-sitter.timer
 ```bash
 sudo -u ttsitter /opt/tt_sitter/run.sh send --force
 ```
+Если чат не находится, запустите диагностику и посмотрите `/opt/tt_sitter/logs/debug.txt`:
+```bash
+sudo -u ttsitter /opt/tt_sitter/run.sh debug
+```
+
 Скриншоты каждого запуска лежат в `/opt/tt_sitter/logs/` (хранятся последние 30). Если в один день прошло несколько запусков (например, после перезагрузки), повторно сообщение не отправится.
 
 Сменить время: `sudo ./install.sh 09:30` (config и cookies сохранятся). Удалить: `sudo ./uninstall.sh`.

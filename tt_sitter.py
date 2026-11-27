@@ -9,6 +9,7 @@ cookies, выгруженным из обычного браузера.
 Команды:
   import-cookies FILE   импортировать cookies (JSON из расширения Cookie-Editor)
   check                 проверить, что вход выполнен (делает скриншот)
+  debug                 диагностика: что видно на страницах профиля и сообщений
   send [--force]        отправить сообщение (с --force — даже если сегодня уже отправляли)
 """
 import argparse
@@ -53,6 +54,7 @@ def load_config():
 
     return {
         "target": env("TT_TARGET").lstrip("@"),
+        "target_name": env("TT_TARGET_NAME"),
         "messages": [m for m in env("TT_MESSAGES", ".").split("|") if m.strip()] or ["."],
         "tz": env("TT_TIMEZONE", "UTC"),
         "headless": env("TT_HEADLESS", "1") != "0",
@@ -168,89 +170,133 @@ def ensure_not_login(page):
         pass
 
 
+INPUT_SELECTORS = [
+    '[data-e2e="message-input-area"] [contenteditable="true"]',
+    '[data-e2e="message-input-area"]',
+    '.public-DraftEditor-content[contenteditable="true"]',
+    '[contenteditable="true"][role="textbox"]',
+    'textarea[placeholder]',
+    '[contenteditable="true"]',
+    'textarea',
+]
+
+MESSAGE_BUTTON_NAMES = ["Message", "Send message", "Сообщение", "Написать", "Написать сообщение"]
+
+
+def all_frames(page):
+    try:
+        return page.frames
+    except Exception:
+        return [page.main_frame]
+
+
 def find_input(page, timeout_ms=25_000):
-    selectors = [
-        '[data-e2e="message-input-area"] [contenteditable="true"]',
-        '[data-e2e="message-input-area"]',
-        'div[class*="DivEditorContainer"] [contenteditable="true"]',
-        '.public-DraftEditor-content[contenteditable="true"]',
-        'div[contenteditable="true"][role="textbox"]',
-        'div[contenteditable="true"]',
-    ]
+    """Ищет поле ввода сообщения на странице и во всех iframe."""
     deadline = time.time() + timeout_ms / 1000
     while time.time() < deadline:
-        for sel in selectors:
-            loc = page.locator(sel)
-            try:
-                if loc.count() and loc.first.is_visible():
-                    return loc.first
-            except Exception:
-                pass
+        for frame in all_frames(page):
+            for sel in INPUT_SELECTORS:
+                try:
+                    loc = frame.locator(sel)
+                    n = min(loc.count(), 10)
+                    # берём последнее видимое — поле чата обычно ниже поиска
+                    for i in range(n - 1, -1, -1):
+                        el = loc.nth(i)
+                        if not el.is_visible():
+                            continue
+                        hint = ((el.get_attribute("placeholder") or "") + " " +
+                                (el.get_attribute("aria-label") or "")).lower()
+                        if "search" in hint or "поиск" in hint:
+                            continue
+                        return el
+                except Exception:
+                    pass
         page.wait_for_timeout(700)
     return None
 
 
-def open_chat(page, target):
-    """Открывает переписку с target. Сначала через кнопку «Message» в профиле,
-    затем запасной путь — через список чатов на /messages."""
+def click_visible(loc):
+    try:
+        n = min(loc.count(), 10)
+        for i in range(n):
+            el = loc.nth(i)
+            if el.is_visible():
+                el.click(timeout=5000)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def latest_page(page):
+    """Если клик открыл новую вкладку — переключаемся на неё."""
+    pages = page.context.pages
+    return pages[-1] if pages else page
+
+
+def find_chat_in_list(page, names, timeout_ms=30_000):
+    """Ищет в списке переписок элемент с ником/именем и кликает по нему."""
+    deadline = time.time() + timeout_ms / 1000
+    while time.time() < deadline:
+        for frame in all_frames(page):
+            for name in names:
+                for loc in (
+                    frame.locator('[data-e2e="chat-list-item"]').filter(has_text=name),
+                    frame.locator(f'a[href*="/@{name}"]'),
+                    frame.get_by_text(name, exact=True),
+                    frame.get_by_text(name, exact=False),
+                ):
+                    if click_visible(loc):
+                        log(f"Нашёл чат по «{name}»")
+                        page.wait_for_timeout(3000)
+                        return True
+        page.wait_for_timeout(1500)
+    return False
+
+
+def open_chat(page, target, target_name=""):
+    """Открывает переписку с target. Возвращает (page, поле_ввода) или (page, None)."""
+    names = [n for n in (target_name, target, "@" + target) if n]
+
     log(f"Открываю профиль @{target}")
     page.goto(f"https://www.tiktok.com/@{target}?lang=en", wait_until="domcontentloaded")
-    page.wait_for_timeout(4000)
+    page.wait_for_timeout(5000)
     dismiss_popups(page)
     ensure_not_login(page)
 
-    candidates = [
-        page.locator('[data-e2e="message-button"]'),
-        page.locator('[data-e2e="message-icon"]'),
-        page.get_by_role("button", name="Message", exact=True),
-        page.get_by_role("link", name="Message", exact=True),
-        page.locator('a[href*="/messages?"]'),
-    ]
+    candidates = [page.locator('[data-e2e="message-button"]'), page.locator('[data-e2e="message-icon"]')]
+    for nm in MESSAGE_BUTTON_NAMES:
+        candidates += [page.get_by_role("button", name=nm, exact=True),
+                       page.get_by_role("link", name=nm, exact=True)]
     for loc in candidates:
-        try:
-            if loc.count() and loc.first.is_visible():
-                loc.first.click()
-                page.wait_for_timeout(4000)
+        if click_visible(loc):
+            log("Нажал кнопку Message в профиле")
+            page.wait_for_timeout(5000)
+            page = latest_page(page)
+            log(f"URL после клика: {page.url}")
+            if "message" not in page.url:
+                break  # не перешли в сообщения — не рискуем писать в чужое поле
+            inp = find_input(page, 20_000)
+            if inp:
+                return page, inp
+            # открылся список сообщений, но не конкретный чат
+            if find_chat_in_list(page, names, 15_000):
                 inp = find_input(page)
                 if inp:
-                    return inp
-        except Exception:
-            pass
+                    return page, inp
+            break
 
-    log("Кнопка Message в профиле не сработала, ищу чат в /messages")
+    log("Ищу чат в списке сообщений")
     page.goto("https://www.tiktok.com/messages?lang=en", wait_until="domcontentloaded")
-    page.wait_for_timeout(6000)
+    page.wait_for_timeout(8000)
     dismiss_popups(page)
     ensure_not_login(page)
-    items = page.locator('[data-e2e="chat-list-item"]')
-    try:
-        items.first.wait_for(timeout=20_000)
-    except Exception:
-        return None
-    # Ищем элемент списка, где встречается ник; если не нашли — пробуем каждый по очереди
-    for i in range(min(items.count(), 50)):
-        item = items.nth(i)
-        try:
-            text = item.inner_text().lower()
-            html = item.inner_html().lower()
-        except Exception:
-            continue
-        if target.lower() in text or f"/@{target.lower()}" in html:
-            item.click()
-            page.wait_for_timeout(3000)
-            return find_input(page)
-    for i in range(min(items.count(), 30)):
-        items.nth(i).click()
-        page.wait_for_timeout(2500)
-        header = page.locator('[data-e2e="chat-header"], [class*="ChatHeader"]')
-        try:
-            htxt = header.first.inner_text().lower() if header.count() else ""
-            hhtml = header.first.inner_html().lower() if header.count() else ""
-        except Exception:
-            htxt = hhtml = ""
-        if target.lower() in htxt or f"/@{target.lower()}" in hhtml:
-            return find_input(page)
-    return None
+    log(f"URL сообщений: {page.url}")
+    if find_chat_in_list(page, names):
+        inp = find_input(page)
+        if inp:
+            return page, inp
+    return page, None
 
 
 def send_once(cfg, force=False):
@@ -263,7 +309,7 @@ def send_once(cfg, force=False):
         try:
             if not is_logged_in(ctx):
                 raise RuntimeError("Нет авторизации (cookie sessionid). Выполните import-cookies.")
-            inp = open_chat(page, cfg["target"])
+            page, inp = open_chat(page, cfg["target"], cfg["target_name"])
             if not inp:
                 screenshot(page, "no-chat")
                 raise RuntimeError(
@@ -395,7 +441,7 @@ def cmd_check(cfg):
         screenshot(page, "check")
         url = page.url
         ok = is_logged_in(ctx) and "login" not in url
-        has_list = page.locator('[data-e2e="chat-list-item"]').count()
+        has_list = sum(f.locator('[data-e2e="chat-list-item"]').count() for f in all_frames(page))
         ctx.close()
     if ok:
         log(f"OK: вход выполнен. Чатов на странице: {has_list}. URL: {url}")
@@ -404,12 +450,68 @@ def cmd_check(cfg):
     return 1
 
 
+def dump_page(page, title, target):
+    lines = [f"===== {title}", f"URL: {page.url}", f"frames: {len(all_frames(page))}"]
+    for fi, frame in enumerate(all_frames(page)):
+        try:
+            info = frame.evaluate("""(target) => {
+                const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+                const e2e = [...new Set([...document.querySelectorAll('[data-e2e]')].filter(vis)
+                              .map(e => e.getAttribute('data-e2e')))].slice(0, 80);
+                const edits = [...document.querySelectorAll('[contenteditable="true"], textarea, input[type="text"]')]
+                              .filter(vis).map(e => `${e.tagName} ph=${e.getAttribute('placeholder')||''} `
+                              + `aria=${e.getAttribute('aria-label')||''} cls=${(e.className||'').toString().slice(0,60)}`);
+                const btns = [...document.querySelectorAll('button, [role=button], a')].filter(vis)
+                              .map(e => (e.innerText||e.getAttribute('aria-label')||'').trim().slice(0,30))
+                              .filter(Boolean);
+                const body = document.body ? document.body.innerText : '';
+                return {e2e, edits, btns: [...new Set(btns)].slice(0, 60),
+                        targetFound: body.toLowerCase().includes(target.toLowerCase())};
+            }""", target)
+        except Exception as e:
+            lines.append(f"  frame{fi} {frame.url[:80]}: ошибка {e}")
+            continue
+        lines.append(f"  frame{fi} {frame.url[:100]}")
+        lines.append(f"    ник найден в тексте: {info['targetFound']}")
+        lines.append(f"    data-e2e: {info['e2e']}")
+        lines.append(f"    поля ввода: {info['edits']}")
+        lines.append(f"    кнопки/ссылки: {info['btns']}")
+    return "\n".join(lines)
+
+
+def cmd_debug(cfg):
+    from playwright.sync_api import sync_playwright
+
+    out = []
+    with sync_playwright() as pw:
+        ctx = open_browser(pw, cfg)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto(f"https://www.tiktok.com/@{cfg['target']}?lang=en", wait_until="domcontentloaded")
+        page.wait_for_timeout(7000)
+        dismiss_popups(page)
+        screenshot(page, "debug-profile")
+        out.append(dump_page(page, "ПРОФИЛЬ", cfg["target"]))
+        page.goto("https://www.tiktok.com/messages?lang=en", wait_until="domcontentloaded")
+        page.wait_for_timeout(12000)
+        dismiss_popups(page)
+        screenshot(page, "debug-messages")
+        out.append(dump_page(page, "СООБЩЕНИЯ", cfg["target"]))
+        ctx.close()
+    text = "\n\n".join(out)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    (LOG_DIR / "debug.txt").write_text(text, encoding="utf-8")
+    print(text)
+    log(f"Сохранено в {LOG_DIR / 'debug.txt'}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="TikTok daily streak keeper")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p_imp = sub.add_parser("import-cookies")
     p_imp.add_argument("file")
     sub.add_parser("check")
+    sub.add_parser("debug")
     p_send = sub.add_parser("send")
     p_send.add_argument("--force", action="store_true")
     args = ap.parse_args()
@@ -419,6 +521,8 @@ def main():
         sys.exit(cmd_import(cfg, args.file))
     if args.cmd == "check":
         sys.exit(cmd_check(cfg))
+    if args.cmd == "debug":
+        sys.exit(cmd_debug(cfg))
     if args.cmd == "send":
         sys.exit(cmd_send(cfg, args.force))
 
