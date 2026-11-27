@@ -193,7 +193,11 @@ def all_frames(page):
 def find_input(page, timeout_ms=25_000):
     """Ищет поле ввода сообщения на странице и во всех iframe."""
     deadline = time.time() + timeout_ms / 1000
+    last_close = 0.0
     while time.time() < deadline:
+        if time.time() - last_close > 4:
+            close_modals(page)
+            last_close = time.time()
         for frame in all_frames(page):
             for sel in INPUT_SELECTORS:
                 try:
@@ -365,6 +369,13 @@ def send_once(cfg, force=False):
             page, inp = open_chat(page, cfg["target"], cfg["target_name"])
             if not inp:
                 screenshot(page, "no-chat")
+                try:
+                    dump = dump_page(page, "НЕ НАЙДЕН ЧАТ", cfg["target"])
+                    LOG_DIR.mkdir(parents=True, exist_ok=True)
+                    (LOG_DIR / "debug-fail.txt").write_text(dump, encoding="utf-8")
+                    print(dump, flush=True)
+                except Exception as e:
+                    log(f"Не удалось сохранить диагностику: {e}")
                 raise RuntimeError(
                     "Не удалось открыть чат. Проверьте ник, что вы взаимно подписаны/переписывались, "
                     "и что cookies не протухли (команда check)."
