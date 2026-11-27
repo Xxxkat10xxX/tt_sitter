@@ -1,0 +1,9 @@
+config.env
+cookies*.json
+profile/
+state/
+logs/
+browsers/
+venv/
+__pycache__/
+*.png

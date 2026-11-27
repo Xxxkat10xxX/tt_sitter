@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""
+tt_sitter — раз в день отправляет короткое сообщение (точку / эмодзи)
+конкретному пользователю в личку TikTok, чтобы не терять «огонёк».
+
+Работает через Chromium (Playwright) от вашего аккаунта, авторизация — по
+cookies, выгруженным из обычного браузера.
+
+Команды:
+  import-cookies FILE   импортировать cookies (JSON из расширения Cookie-Editor)
+  check                 проверить, что вход выполнен (делает скриншот)
+  send [--force]        отправить сообщение (с --force — даже если сегодня уже отправляли)
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import random
+import sys
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+BASE_DIR = Path(os.environ.get("TT_BASE_DIR", Path(__file__).resolve().parent))
+PROFILE_DIR = BASE_DIR / "profile"
+STATE_DIR = BASE_DIR / "state"
+LOG_DIR = BASE_DIR / "logs"
+STATE_FILE = STATE_DIR / "last_sent.json"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+# ----------------------------------------------------------------- config ---
+def load_config():
+    cfg_path = BASE_DIR / "config.env"
+    if cfg_path.exists():
+        for line in cfg_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            v = v.strip().strip('"').strip("'")
+            os.environ.setdefault(k.strip(), v)
+
+    def env(name, default=""):
+        return os.environ.get(name, default).strip()
+
+    return {
+        "target": env("TT_TARGET").lstrip("@"),
+        "messages": [m for m in env("TT_MESSAGES", ".").split("|") if m.strip()] or ["."],
+        "tz": env("TT_TIMEZONE", "UTC"),
+        "headless": env("TT_HEADLESS", "1") != "0",
+        "retries": int(env("TT_RETRIES", "3") or 3),
+        "retry_delay": int(env("TT_RETRY_DELAY", "120") or 120),
+        "tg_token": env("TT_TG_TOKEN"),
+        "tg_chat": env("TT_TG_CHAT_ID"),
+        "tg_success": env("TT_TG_NOTIFY_SUCCESS", "0") == "1",
+        "proxy": env("TT_PROXY"),
+    }
+
+
+def log(msg):
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def notify(cfg, text):
+    if not (cfg["tg_token"] and cfg["tg_chat"]):
+        return
+    try:
+        data = urllib.parse.urlencode({"chat_id": cfg["tg_chat"], "text": f"tt_sitter: {text}"}).encode()
+        urllib.request.urlopen(
+            f"https://api.telegram.org/bot{cfg['tg_token']}/sendMessage", data=data, timeout=20
+        )
+    except Exception as e:  # уведомления не должны ронять скрипт
+        log(f"Не удалось отправить уведомление в Telegram: {e}")
+
+
+def today(cfg):
+    return dt.datetime.now(ZoneInfo(cfg["tz"])).date().isoformat()
+
+
+def read_state():
+    try:
+        return json.loads(STATE_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def write_state(data):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------- browser ---
+def open_browser(pw, cfg):
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    kwargs = dict(
+        user_data_dir=str(PROFILE_DIR),
+        headless=cfg["headless"],
+        # channel="chromium" = полноценный Chromium в новом headless-режиме,
+        # его сложнее отличить от обычного браузера, чем headless-shell.
+        channel="chromium",
+        user_agent=USER_AGENT,
+        locale="en-US",
+        viewport={"width": 1366, "height": 860},
+        args=[
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+        ],
+    )
+    if cfg["proxy"]:
+        kwargs["proxy"] = {"server": cfg["proxy"]}
+    ctx = pw.chromium.launch_persistent_context(**kwargs)
+    ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
+    ctx.set_default_timeout(30_000)
+    return ctx
+
+
+def screenshot(page, name):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = LOG_DIR / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{name}.png"
+    try:
+        page.screenshot(path=str(path), full_page=False)
+        log(f"Скриншот: {path}")
+    except Exception:
+        pass
+    # храним только последние 30 скриншотов
+    shots = sorted(LOG_DIR.glob("*.png"))
+    for old in shots[:-30]:
+        old.unlink(missing_ok=True)
+
+
+def dismiss_popups(page):
+    for label in ["Accept all", "Allow all", "Decline optional cookies", "Not now", "Got it", "Close"]:
+        try:
+            btn = page.get_by_role("button", name=label, exact=False)
+            if btn.count() and btn.first.is_visible():
+                btn.first.click(timeout=2000)
+                page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+
+def is_logged_in(ctx):
+    return any(c["name"] == "sessionid" and c["value"] for c in ctx.cookies("https://www.tiktok.com"))
+
+
+def ensure_not_login(page):
+    if "/login" in page.url:
+        raise RuntimeError("Нет авторизации: TikTok перекинул на страницу входа. "
+                           "Cookies протухли — выполните import-cookies заново.")
+    # Профиль открыт, но в шапке есть кнопка «Log in» — значит, гость
+    try:
+        btn = page.locator('[data-e2e="top-login-button"]')
+        if btn.count() and btn.first.is_visible():
+            raise RuntimeError("Нет авторизации: сайт открыт как гость. Выполните import-cookies заново.")
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
+
+def find_input(page, timeout_ms=25_000):
+    selectors = [
+        '[data-e2e="message-input-area"] [contenteditable="true"]',
+        '[data-e2e="message-input-area"]',
+        'div[class*="DivEditorContainer"] [contenteditable="true"]',
+        '.public-DraftEditor-content[contenteditable="true"]',
+        'div[contenteditable="true"][role="textbox"]',
+        'div[contenteditable="true"]',
+    ]
+    deadline = time.time() + timeout_ms / 1000
+    while time.time() < deadline:
+        for sel in selectors:
+            loc = page.locator(sel)
+            try:
+                if loc.count() and loc.first.is_visible():
+                    return loc.first
+            except Exception:
+                pass
+        page.wait_for_timeout(700)
+    return None
+
+
+def open_chat(page, target):
+    """Открывает переписку с target. Сначала через кнопку «Message» в профиле,
+    затем запасной путь — через список чатов на /messages."""
+    log(f"Открываю профиль @{target}")
+    page.goto(f"https://www.tiktok.com/@{target}?lang=en", wait_until="domcontentloaded")
+    page.wait_for_timeout(4000)
+    dismiss_popups(page)
+    ensure_not_login(page)
+
+    candidates = [
+        page.locator('[data-e2e="message-button"]'),
+        page.locator('[data-e2e="message-icon"]'),
+        page.get_by_role("button", name="Message", exact=True),
+        page.get_by_role("link", name="Message", exact=True),
+        page.locator('a[href*="/messages?"]'),
+    ]
+    for loc in candidates:
+        try:
+            if loc.count() and loc.first.is_visible():
+                loc.first.click()
+                page.wait_for_timeout(4000)
+                inp = find_input(page)
+                if inp:
+                    return inp
+        except Exception:
+            pass
+
+    log("Кнопка Message в профиле не сработала, ищу чат в /messages")
+    page.goto("https://www.tiktok.com/messages?lang=en", wait_until="domcontentloaded")
+    page.wait_for_timeout(6000)
+    dismiss_popups(page)
+    ensure_not_login(page)
+    items = page.locator('[data-e2e="chat-list-item"]')
+    try:
+        items.first.wait_for(timeout=20_000)
+    except Exception:
+        return None
+    # Ищем элемент списка, где встречается ник; если не нашли — пробуем каждый по очереди
+    for i in range(min(items.count(), 50)):
+        item = items.nth(i)
+        try:
+            text = item.inner_text().lower()
+            html = item.inner_html().lower()
+        except Exception:
+            continue
+        if target.lower() in text or f"/@{target.lower()}" in html:
+            item.click()
+            page.wait_for_timeout(3000)
+            return find_input(page)
+    for i in range(min(items.count(), 30)):
+        items.nth(i).click()
+        page.wait_for_timeout(2500)
+        header = page.locator('[data-e2e="chat-header"], [class*="ChatHeader"]')
+        try:
+            htxt = header.first.inner_text().lower() if header.count() else ""
+            hhtml = header.first.inner_html().lower() if header.count() else ""
+        except Exception:
+            htxt = hhtml = ""
+        if target.lower() in htxt or f"/@{target.lower()}" in hhtml:
+            return find_input(page)
+    return None
+
+
+def send_once(cfg, force=False):
+    from playwright.sync_api import sync_playwright
+
+    message = random.choice(cfg["messages"])
+    with sync_playwright() as pw:
+        ctx = open_browser(pw, cfg)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        try:
+            if not is_logged_in(ctx):
+                raise RuntimeError("Нет авторизации (cookie sessionid). Выполните import-cookies.")
+            inp = open_chat(page, cfg["target"])
+            if not inp:
+                screenshot(page, "no-chat")
+                raise RuntimeError(
+                    "Не удалось открыть чат. Проверьте ник, что вы взаимно подписаны/переписывались, "
+                    "и что cookies не протухли (команда check)."
+                )
+            inp.click()
+            page.wait_for_timeout(500)
+            page.keyboard.type(message, delay=random.randint(60, 140))
+            page.wait_for_timeout(700)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(3500)
+
+            # Проверка: поле ввода должно очиститься после отправки
+            try:
+                left = inp.inner_text().strip()
+            except Exception:
+                left = ""
+            if left and left == message.strip():
+                # Иногда Enter не срабатывает — пробуем кнопку отправки
+                btn = page.locator('[data-e2e="message-send"], [data-e2e="send-button"]')
+                if btn.count():
+                    btn.first.click()
+                    page.wait_for_timeout(3000)
+                    left = inp.inner_text().strip()
+                if left == message.strip():
+                    screenshot(page, "not-sent")
+                    raise RuntimeError("Сообщение набрано, но не отправилось.")
+            screenshot(page, "sent")
+            log(f"Отправлено @{cfg['target']}: {message!r}")
+            return message
+        except Exception:
+            screenshot(page, "error")
+            raise
+        finally:
+            ctx.close()
+
+
+# --------------------------------------------------------------- commands ---
+def cmd_send(cfg, force):
+    if not cfg["target"] or cfg["target"] == "username_here":
+        log("TT_TARGET не задан в config.env")
+        return 2
+    day = today(cfg)
+    state = read_state()
+    if not force and state.get("date") == day:
+        log(f"Сегодня ({day}) уже отправляли — пропускаю.")
+        return 0
+
+    last_err = None
+    for attempt in range(1, cfg["retries"] + 1):
+        try:
+            log(f"Попытка {attempt}/{cfg['retries']}")
+            msg = send_once(cfg, force)
+            write_state({"date": day, "message": msg, "target": cfg["target"],
+                         "at": dt.datetime.now().isoformat(timespec="seconds")})
+            if cfg["tg_success"]:
+                notify(cfg, f"✅ отправлено @{cfg['target']}: {msg}")
+            return 0
+        except Exception as e:
+            last_err = e
+            log(f"Ошибка: {e}")
+            traceback.print_exc()
+            if "авторизации" in str(e):
+                break
+            if attempt < cfg["retries"]:
+                time.sleep(cfg["retry_delay"])
+    notify(cfg, f"❌ не удалось отправить @{cfg['target']}: {last_err}")
+    return 1
+
+
+def convert_cookie(c):
+    same = str(c.get("sameSite", "Lax")).lower()
+    same = {"no_restriction": "None", "none": "None", "strict": "Strict"}.get(same, "Lax")
+    out = {
+        "name": c["name"],
+        "value": c["value"],
+        "domain": c.get("domain") or ".tiktok.com",
+        "path": c.get("path") or "/",
+        "httpOnly": bool(c.get("httpOnly", False)),
+        "secure": bool(c.get("secure", True)),
+        "sameSite": same,
+    }
+    if same == "None":
+        out["secure"] = True
+    exp = c.get("expirationDate", c.get("expires"))
+    if exp and float(exp) > 0:
+        out["expires"] = float(exp)
+    return out
+
+
+def cmd_import(cfg, path):
+    from playwright.sync_api import sync_playwright
+
+    raw = Path(path).read_text(encoding="utf-8").strip()
+    if raw.startswith("[") or raw.startswith("{"):
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = data.get("cookies", [])
+        cookies = [convert_cookie(c) for c in data if "tiktok" in (c.get("domain") or "tiktok")]
+    else:
+        # Просто значение sessionid одной строкой
+        cookies = [convert_cookie({"name": "sessionid", "value": raw, "domain": ".tiktok.com",
+                                   "httpOnly": True, "secure": True})]
+    if not any(c["name"] == "sessionid" for c in cookies):
+        log("В файле нет cookie sessionid — вы точно выгружали cookies залогиненного tiktok.com?")
+        return 2
+    with sync_playwright() as pw:
+        ctx = open_browser(pw, cfg)
+        ctx.add_cookies(cookies)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto("https://www.tiktok.com/?lang=en", wait_until="domcontentloaded")
+        page.wait_for_timeout(5000)
+        screenshot(page, "import")
+        ctx.close()
+    log(f"Импортировано cookies: {len(cookies)}. Теперь выполните: check")
+    return 0
+
+
+def cmd_check(cfg):
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        ctx = open_browser(pw, cfg)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.goto("https://www.tiktok.com/messages?lang=en", wait_until="domcontentloaded")
+        page.wait_for_timeout(7000)
+        dismiss_popups(page)
+        screenshot(page, "check")
+        url = page.url
+        ok = is_logged_in(ctx) and "login" not in url
+        has_list = page.locator('[data-e2e="chat-list-item"]').count()
+        ctx.close()
+    if ok:
+        log(f"OK: вход выполнен. Чатов на странице: {has_list}. URL: {url}")
+        return 0
+    log(f"НЕТ входа (URL: {url}). Повторите import-cookies со свежими cookies.")
+    return 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description="TikTok daily streak keeper")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_imp = sub.add_parser("import-cookies")
+    p_imp.add_argument("file")
+    sub.add_parser("check")
+    p_send = sub.add_parser("send")
+    p_send.add_argument("--force", action="store_true")
+    args = ap.parse_args()
+
+    cfg = load_config()
+    if args.cmd == "import-cookies":
+        sys.exit(cmd_import(cfg, args.file))
+    if args.cmd == "check":
+        sys.exit(cmd_check(cfg))
+    if args.cmd == "send":
+        sys.exit(cmd_send(cfg, args.force))
+
+
+if __name__ == "__main__":
+    main()
