@@ -219,57 +219,113 @@ def find_input(page, timeout_ms=25_000):
     return None
 
 
-MODAL_CLOSE_NAMES = ["Close", "Got it", "Not now", "Skip", "Cancel", "OK", "Later", "Maybe later",
-                     "Dismiss", "Закрыть", "Понятно", "Не сейчас", "Пропустить", "Отмена"]
+MODAL_CLOSE_WORDS = ["close", "not now", "skip", "later", "maybe later", "cancel", "dismiss",
+                     "no thanks", "got it", "ok", "закрыть", "не сейчас", "пропустить", "позже",
+                     "отмена", "понятно"]
+
+# JS: найти видимые модальные окна (TUX-портал TikTok и role=dialog)
+JS_VISIBLE_MODALS = """() => {
+  const vis = e => { const r = e.getBoundingClientRect(); const st = getComputedStyle(e);
+                     return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
+  const roots = [...document.querySelectorAll('#tux-portal-container > *, [role="dialog"], [aria-modal="true"]')];
+  return roots.filter(vis).map(e => (e.innerText || '').trim().replace(/\\s*\\n\\s*/g, ' | ').slice(0, 300));
+}"""
+
+# JS: нажать кнопку закрытия внутри модалки. Сначала по тексту/aria-label,
+# затем — кнопку-иконку без текста (крестик). Кнопки вроде «Get started» не трогаем.
+JS_CLICK_CLOSE = """(words) => {
+  const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const roots = [...document.querySelectorAll('#tux-portal-container > *, [role="dialog"], [aria-modal="true"]')].filter(vis);
+  for (const root of roots) {
+    const btns = [...root.querySelectorAll('button, [role="button"], [class*="lose"]')].filter(vis);
+    const label = b => ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+    let hit = btns.find(b => words.includes(label(b)) || words.some(w => (b.getAttribute('aria-label')||'').toLowerCase() === w));
+    if (!hit) hit = btns.find(b => /close/i.test((b.className || '').toString() + ' ' + (b.getAttribute('data-e2e') || '')));
+    if (!hit) hit = btns.find(b => !(b.innerText || '').trim() && b.querySelector('svg'));
+    if (hit) { hit.click(); return label(hit) || (hit.className || '').toString().slice(0, 60) || 'icon'; }
+  }
+  return null;
+}"""
 
 
 def close_modals(page):
-    """Закрывает всплывающие окна TikTok (_TUXModal и т.п.), которые перекрывают чат."""
-    modal_sel = '#tux-portal-container [class*="TUXModal"], [role="dialog"]'
-    for _ in range(4):
-        modal = page.locator(modal_sel)
+    """Закрывает всплывающие окна TikTok (например «Level up your account»),
+    которые перекрывают чат и перехватывают фокус. Возвращает True, если окон не осталось."""
+    logged = set()
+    for _ in range(5):
         try:
-            if not (modal.count() and modal.first.is_visible()):
-                return
-            text = page.locator('#tux-portal-container, [role="dialog"]').first.inner_text(timeout=2000).strip().replace("\n", " | ")[:300]
-            log(f"Всплывающее окно: {text!r}")
+            modals = page.evaluate(JS_VISIBLE_MODALS)
+        except Exception:
+            return True
+        modals = [m for m in modals if m] or modals
+        if not modals:
+            return True
+        for m in modals:
+            if m not in logged:
+                log(f"Всплывающее окно: {m!r}")
+                logged.add(m)
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(700)
+        try:
+            what = page.evaluate(JS_CLICK_CLOSE, MODAL_CLOSE_WORDS)
+            if what:
+                log(f"Нажал в окне: {what!r}")
         except Exception:
             pass
-        page.keyboard.press("Escape")
-        page.wait_for_timeout(800)
-        try:
-            if not modal.first.is_visible():
-                return
-        except Exception:
-            return
-        scope = page.locator("#tux-portal-container, [role='dialog']")
-        clicked = click_visible(scope.locator('[aria-label="Close"], [aria-label="close"], [data-e2e*="close"]'))
-        if not clicked:
-            for nm in MODAL_CLOSE_NAMES:
-                if click_visible(scope.get_by_role("button", name=nm, exact=True)):
-                    clicked = True
-                    break
-        page.wait_for_timeout(1000)
-    # Не закрылось — просто прячем оверлей, чтобы он не перехватывал клики
+        page.wait_for_timeout(1200)
+    # Не закрылось — удаляем оверлей из DOM, чтобы он не перехватывал клики и фокус
     try:
         page.evaluate("""() => document.querySelectorAll(
-            '#tux-portal-container > *, [class*="TUXModal-backdrop"]').forEach(e => e.style.display = 'none')""")
-        log("Оверлей скрыт через JS")
+            '#tux-portal-container > *, [class*="TUXModal"], [aria-modal="true"]').forEach(e => e.remove())""")
+        log("Окно не закрылось кнопками — удалил оверлей через JS")
     except Exception:
         pass
+    return False
+
+
+def input_has_focus(inp):
+    try:
+        return inp.evaluate("e => e === document.activeElement || e.contains(document.activeElement)")
+    except Exception:
+        return False
 
 
 def focus_input(page, inp):
-    close_modals(page)
+    """Ставит курсор в поле ввода. Бросает ошибку, если не удалось."""
+    for attempt in range(3):
+        close_modals(page)
+        try:
+            inp.click(timeout=5000)
+        except Exception as e:
+            log(f"Клик по полю не прошёл ({type(e).__name__}), ставлю фокус напрямую")
+            try:
+                inp.evaluate("e => e.focus()")
+            except Exception:
+                pass
+        page.wait_for_timeout(500)
+        if input_has_focus(inp):
+            return
+        log("Фокус не в поле ввода, пробую ещё раз")
+    raise RuntimeError("Не удалось поставить курсор в поле ввода (мешает всплывающее окно).")
+
+
+def input_text(inp):
     try:
-        inp.click(timeout=5000)
-        return
-    except Exception as e:
-        log(f"Клик по полю не прошёл ({type(e).__name__}), ставлю фокус напрямую")
-    try:
-        inp.focus(timeout=5000)
+        return (inp.inner_text() or "").replace("\u200b", "").strip()
     except Exception:
-        inp.click(force=True, timeout=5000)
+        return ""
+
+
+JS_COUNT_BUBBLES = """(msg) => [...document.querySelectorAll('body *')].filter(e =>
+    !e.closest('[contenteditable="true"]') && e.children.length === 0 &&
+    (e.innerText || '').trim() === msg).length"""
+
+
+def count_bubbles(page, msg):
+    try:
+        return page.evaluate(JS_COUNT_BUBBLES, msg)
+    except Exception:
+        return -1
 
 
 def click_visible(loc):
@@ -380,28 +436,44 @@ def send_once(cfg, force=False):
                     "Не удалось открыть чат. Проверьте ник, что вы взаимно подписаны/переписывались, "
                     "и что cookies не протухли (команда check)."
                 )
+            msg = message.strip()
+            before = count_bubbles(page, msg)
             focus_input(page, inp)
-            page.wait_for_timeout(500)
             page.keyboard.type(message, delay=random.randint(60, 140))
             page.wait_for_timeout(700)
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(3500)
 
-            # Проверка: поле ввода должно очиститься после отправки
-            try:
-                left = inp.inner_text().strip()
-            except Exception:
-                left = ""
-            if left and left == message.strip():
-                # Иногда Enter не срабатывает — пробуем кнопку отправки
-                btn = page.locator('[data-e2e="message-send"], [data-e2e="send-button"]')
-                if btn.count():
-                    btn.first.click()
+            # 1) текст действительно попал в поле чата
+            typed = input_text(inp)
+            if typed != msg:
+                screenshot(page, "not-typed")
+                raise RuntimeError(f"Текст не попал в поле ввода (в поле: {typed!r}).")
+
+            # 2) отправляем и ждём, что поле очистится
+            page.keyboard.press("Enter")
+            cleared = False
+            for _ in range(10):
+                page.wait_for_timeout(700)
+                if input_text(inp) == "":
+                    cleared = True
+                    break
+            if not cleared:
+                btn = page.locator('[data-e2e="message-send"], [data-e2e="send-button"], [aria-label="Send"]')
+                if click_visible(btn):
                     page.wait_for_timeout(3000)
-                    left = inp.inner_text().strip()
-                if left == message.strip():
-                    screenshot(page, "not-sent")
-                    raise RuntimeError("Сообщение набрано, но не отправилось.")
+                    cleared = input_text(inp) == ""
+            if not cleared:
+                screenshot(page, "not-sent")
+                raise RuntimeError("Сообщение набрано, но не отправилось (поле не очистилось).")
+
+            # 3) сообщение появилось в переписке
+            after = before
+            for _ in range(10):
+                after = count_bubbles(page, msg)
+                if before >= 0 and after > before:
+                    break
+                page.wait_for_timeout(700)
+            if before >= 0 and after <= before:
+                log("ВНИМАНИЕ: поле очистилось, но новое сообщение в чате не видно — проверьте скриншот.")
             screenshot(page, "sent")
             log(f"Отправлено @{cfg['target']}: {message!r}")
             return message
