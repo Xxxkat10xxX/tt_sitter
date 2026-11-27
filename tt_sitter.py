@@ -215,6 +215,59 @@ def find_input(page, timeout_ms=25_000):
     return None
 
 
+MODAL_CLOSE_NAMES = ["Close", "Got it", "Not now", "Skip", "Cancel", "OK", "Later", "Maybe later",
+                     "Dismiss", "Закрыть", "Понятно", "Не сейчас", "Пропустить", "Отмена"]
+
+
+def close_modals(page):
+    """Закрывает всплывающие окна TikTok (_TUXModal и т.п.), которые перекрывают чат."""
+    modal_sel = '#tux-portal-container [class*="TUXModal"], [role="dialog"]'
+    for _ in range(4):
+        modal = page.locator(modal_sel)
+        try:
+            if not (modal.count() and modal.first.is_visible()):
+                return
+            text = page.locator('#tux-portal-container, [role="dialog"]').first.inner_text(timeout=2000).strip().replace("\n", " | ")[:300]
+            log(f"Всплывающее окно: {text!r}")
+        except Exception:
+            pass
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(800)
+        try:
+            if not modal.first.is_visible():
+                return
+        except Exception:
+            return
+        scope = page.locator("#tux-portal-container, [role='dialog']")
+        clicked = click_visible(scope.locator('[aria-label="Close"], [aria-label="close"], [data-e2e*="close"]'))
+        if not clicked:
+            for nm in MODAL_CLOSE_NAMES:
+                if click_visible(scope.get_by_role("button", name=nm, exact=True)):
+                    clicked = True
+                    break
+        page.wait_for_timeout(1000)
+    # Не закрылось — просто прячем оверлей, чтобы он не перехватывал клики
+    try:
+        page.evaluate("""() => document.querySelectorAll(
+            '#tux-portal-container > *, [class*="TUXModal-backdrop"]').forEach(e => e.style.display = 'none')""")
+        log("Оверлей скрыт через JS")
+    except Exception:
+        pass
+
+
+def focus_input(page, inp):
+    close_modals(page)
+    try:
+        inp.click(timeout=5000)
+        return
+    except Exception as e:
+        log(f"Клик по полю не прошёл ({type(e).__name__}), ставлю фокус напрямую")
+    try:
+        inp.focus(timeout=5000)
+    except Exception:
+        inp.click(force=True, timeout=5000)
+
+
 def click_visible(loc):
     try:
         n = min(loc.count(), 10)
@@ -316,7 +369,7 @@ def send_once(cfg, force=False):
                     "Не удалось открыть чат. Проверьте ник, что вы взаимно подписаны/переписывались, "
                     "и что cookies не протухли (команда check)."
                 )
-            inp.click()
+            focus_input(page, inp)
             page.wait_for_timeout(500)
             page.keyboard.type(message, delay=random.randint(60, 140))
             page.wait_for_timeout(700)
